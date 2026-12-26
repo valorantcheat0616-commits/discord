@@ -1,2 +1,3 @@
-fastapi
-uvicorn
+discord.py>=2.3
+aiohttp>=3.9
+uvicorn>=0.30
